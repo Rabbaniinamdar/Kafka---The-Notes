@@ -19,8 +19,9 @@
 12. [Idempotency](#12-idempotency)
 13. [Retry Mechanism](#13-retry-mechanism)
 14. [Dead Letter Queue (DLQ)](#14-dead-letter-queue-dlq)
-15. [Kafka vs RabbitMQ](#15-kafka-vs-rabbitmq)
-16. [Common Interview Questions](#16-common-interview-questions)
+15. [Transactional Outbox Pattern](#t`5-ransactional-outbox-pattern)
+16. [Kafka vs RabbitMQ](#15-kafka-vs-rabbitmq)
+17. [Common Interview Questions](#16-common-interview-questions)
 
 ---
 
@@ -1038,8 +1039,283 @@ IGNORED  → admin reviewed it and decided it's bad data, discarded intentionall
 ```
 
 ---
+## 15. Transactional Outbox Pattern
 
-## 15. Kafka vs RabbitMQ
+The Transactional Outbox Pattern solves one of the most fundamental problems in distributed systems — the **dual-write problem**. Any time you need to both save data to a database AND publish an event to Kafka in response to that save, you face a race condition where one operation can succeed and the other can fail, leaving your system in an inconsistent state.
+
+### The Problem It Solves
+
+```
+❌ WITHOUT OUTBOX — naive approach
+
+@Transactional
+public ApiResponse<String> transfer(TransactionRequest req) {
+    transactionRepository.save(txn);        // Step 1: DB write ✅
+    kafkaTemplate.send("topic", event);     // Step 2: Kafka publish
+    // What if Kafka is down here?          //         ❌ event lost forever
+    // What if the service crashes here?    //         ❌ DB saved, no event
+}
+
+Result: Transaction saved as INITIATED in DB,
+        but DebitConsumer never receives the event,
+        saga never progresses,
+        money never moves,
+        user sees transfer "stuck" forever 💀
+```
+
+The core issue is that **a database transaction and a Kafka publish are two separate operations** — there is no way to wrap them in a single atomic unit natively. The outbox pattern solves this by making the database itself the source of truth for pending events.
+
+### How It Works
+
+```
+✅ WITH OUTBOX — atomic guarantee
+
+@Transactional   ← single DB transaction wraps BOTH writes
+public ApiResponse<String> transfer(TransactionRequest req) {
+
+    // Write 1: business data
+    Transaction txn = Transaction.builder()
+            .txnId(txnRef)
+            .status(TransactionStatus.INITIATED)
+            .build();
+    transactionRepository.save(txn);
+
+    // Write 2: event data (same transaction)
+    String payload = objectMapper.writeValueAsString(
+            new TransactionRequestedEvent(txnRef, fromAccount, toAccount, amount, userId)
+    );
+    outboxRepository.save(new OutboxEvent(
+            UUID.randomUUID().toString(),   // outbox event id
+            txnRef,                         // aggregate id (partition key)
+            "transfer-requested-topic",     // target kafka topic
+            payload,                        // JSON string payload
+            OutboxStatus.PENDING,           // initial status
+            LocalDateTime.now()
+    ));
+
+    // If ANYTHING fails above, both writes rollback together ✅
+    // If both succeed, the outbox record guarantees eventual delivery ✅
+}
+```
+
+The magic is in the database's ACID guarantee: both the `Transaction` record and the `OutboxEvent` record are written in **a single transaction**. They either both commit or both rollback. There is no in-between state where one exists without the other.
+
+### The Outbox Publisher — Polling Relay
+
+The second half of the pattern is a background scheduler that polls the outbox table and publishes pending events to Kafka. This is the relay from database to Kafka.
+
+```java
+// OutboxPublisher.java — transaction-service
+@Service
+public class OutboxPublisher {
+
+    private final OutboxRepository outboxRepository;
+
+    // ✅ MUST be KafkaTemplate<String, String> with StringSerializer
+    // Payload is already a JSON string stored in DB.
+    // JsonSerializer would wrap it in extra quotes → double encoding ❌
+    private final KafkaTemplate<String, String> stringKafkaTemplate;
+
+    public OutboxPublisher(OutboxRepository outboxRepository,
+                           @Qualifier("stringKafkaTemplate")
+                           KafkaTemplate<String, String> stringKafkaTemplate) {
+        this.outboxRepository = outboxRepository;
+        this.stringKafkaTemplate = stringKafkaTemplate;
+    }
+
+    @Scheduled(fixedDelay = 5000) // polls every 5 seconds
+    public void publishPendingEvents() {
+        List<OutboxEvent> events = outboxRepository.findByStatus(OutboxStatus.PENDING);
+
+        for (OutboxEvent event : events) {
+            try {
+                stringKafkaTemplate.send(
+                        event.getTopic(),         // e.g. "transfer-requested-topic"
+                        event.getAggregateId(),   // txnRef → used as partition key
+                        event.getPayload()        // raw JSON string → no re-serialization
+                );
+                event.setStatus(OutboxStatus.SENT); // ✅ mark as delivered
+            } catch (Exception ex) {
+                event.setStatus(OutboxStatus.FAILED); // ❌ will retry on next poll
+                System.out.println("❌ [OUTBOX] Failed to publish: " + ex.getMessage());
+            }
+            outboxRepository.save(event);
+        }
+    }
+}
+```
+
+If Kafka is down when the publisher runs, the event stays `PENDING` in the database. Five seconds later it tries again. And again. Until Kafka comes back up. **No event is ever lost** as long as the database is running.
+
+### Outbox Table Structure
+
+```sql
+-- transaction-service
+CREATE TABLE outbox_events (
+    id           BIGSERIAL    PRIMARY KEY,
+    aggregate_id VARCHAR(100) NOT NULL,    -- txnRef (also used as Kafka partition key)
+    topic        VARCHAR(200) NOT NULL,    -- target Kafka topic
+    payload      TEXT         NOT NULL,    -- JSON string of the event
+    status       VARCHAR(20)  NOT NULL,    -- PENDING / SENT / FAILED
+    created_at   TIMESTAMP    NOT NULL
+);
+
+-- account-service
+CREATE TABLE account_outbox (
+    id             BIGSERIAL    PRIMARY KEY,
+    event_id       VARCHAR(100) UNIQUE NOT NULL,   -- UUID, prevents duplicate inserts
+    account_number VARCHAR(100) NOT NULL,           -- used as Kafka partition key
+    topic          VARCHAR(200) NOT NULL,
+    payload        TEXT         NOT NULL,
+    status         VARCHAR(20)  NOT NULL,
+    created_at     TIMESTAMP    NOT NULL
+);
+```
+
+### Outbox Status Lifecycle
+
+```
+PENDING  →  SENT     (OutboxPublisher successfully published to Kafka)
+PENDING  →  FAILED   (Kafka unavailable — will retry on next poll cycle)
+FAILED   →  SENT     (Kafka came back up, next poll succeeds)
+```
+
+### The Double-Encoding Trap — Most Common Outbox Bug
+
+This is the most important implementation detail and the real bug we hit in CitiCore. It is something almost every developer gets wrong the first time.
+
+```
+WHAT HAPPENS WITH JsonSerializer (WRONG):
+
+DB stores payload as:
+  {"txnRef":"CITI-001","fromAccount":"ACC01","amount":1000}
+
+OutboxPublisher calls:
+  kafkaTemplate.send(topic, key, payload)
+  where payload is a Java String object
+
+KafkaTemplate<String, Object> uses JsonSerializer for the value.
+JsonSerializer sees: "I have a String value to serialize"
+Jackson serializes a String as a JSON string literal → wraps in quotes + escapes
+Kafka broker stores bytes of:
+  "{\"txnRef\":\"CITI-001\",\"fromAccount\":\"ACC01\",\"amount\":1000}"
+   ↑                                                                   ↑
+   outer quotes added by JsonSerializer — the value IS the string
+
+Consumer uses StringDeserializer → gets:
+  "{\"txnRef\":\"CITI-001\",...}"   ← a Java String containing escaped JSON
+
+objectMapper.readValue(payload, TransactionRequestedEvent.class)
+  → Jackson sees: value is a JSON string (not a JSON object)
+  → Tries to construct TransactionRequestedEvent from a String value
+  → FAILS: "no String-argument constructor/factory method" ❌
+
+Error in logs:
+Cannot construct instance of TransactionRequestedEvent:
+no String-argument constructor/factory method to deserialize
+from String value ('{"txnRef":"CITI-001",...}')
+at [Source: (byte[])"\"{\\\"txnRef\\\"...}\""]
+                      ↑ outer quotes visible here
+```
+
+```
+WHAT HAPPENS WITH StringSerializer (CORRECT):
+
+DB stores payload as:
+  {"txnRef":"CITI-001","fromAccount":"ACC01","amount":1000}
+
+OutboxPublisher calls:
+  kafkaTemplate.send(topic, key, payload)
+  where payload is a Java String object
+
+KafkaTemplate<String, String> uses StringSerializer for the value.
+StringSerializer converts String to bytes as-is:
+  payload.getBytes(StandardCharsets.UTF_8)
+  No quoting. No escaping. Just raw bytes.
+
+Kafka broker stores bytes of:
+  {"txnRef":"CITI-001","fromAccount":"ACC01","amount":1000}
+  ← clean, valid JSON object
+
+Consumer uses StringDeserializer → gets:
+  {"txnRef":"CITI-001","fromAccount":"ACC01","amount":1000}
+
+objectMapper.readValue(payload, TransactionRequestedEvent.class)
+  → Jackson sees: valid JSON object
+  → Maps fields to TransactionRequestedEvent
+  → ✅ SUCCESS
+```
+
+The fix requires two beans — one `KafkaTemplate` for POJO sends (used by error handlers and DLQ recoverer), and one for outbox string sends:
+
+```java
+// KafkaConfig.java — account-service & transaction-service
+
+// ✅ For OutboxPublisher — sends raw JSON strings from outbox table
+@Bean("stringProducerFactory")
+public ProducerFactory<String, String> stringProducerFactory() {
+    Map<String, Object> config = new HashMap<>();
+    config.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, "localhost:9092");
+    config.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
+    config.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class); // ← key
+    config.put(ProducerConfig.ACKS_CONFIG, "all");
+    config.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);
+    return new DefaultKafkaProducerFactory<>(config);
+}
+
+// ✅ For DLQ recoverer — sends Object payloads with error headers
+@Bean("jsonProducerFactory")
+public ProducerFactory<String, Object> jsonProducerFactory() {
+    Map<String, Object> config = new HashMap<>();
+    config.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, "localhost:9092");
+    config.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
+    config.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, JsonSerializer.class);
+    config.put(ProducerConfig.ACKS_CONFIG, "all");
+    config.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);
+    return new DefaultKafkaProducerFactory<>(config);
+}
+
+@Bean("stringKafkaTemplate")
+public KafkaTemplate<String, String> stringKafkaTemplate() {
+    return new KafkaTemplate<>(stringProducerFactory()); // ← OutboxPublisher uses this
+}
+
+@Bean("jsonKafkaTemplate")
+public KafkaTemplate<String, Object> kafkaTemplate() {
+    return new KafkaTemplate<>(jsonProducerFactory()); // ← DLQ recoverer uses this
+}
+```
+
+And consumers must match — `StringDeserializer` on the consumer side, manual parse inside the listener:
+
+```java
+// ✅ Consumer — always accepts String, parses manually
+@KafkaListener(topics = "transfer-requested-topic", groupId = "account-debit-group")
+public void onTransfer(String payload) {
+    TransactionRequestedEvent event =
+            objectMapper.readValue(payload, TransactionRequestedEvent.class);
+    // process...
+}
+```
+
+### Outbox vs Direct Kafka Publish — Decision Summary
+
+| Scenario | Use Outbox | Use Direct Publish |
+|---|---|---|
+| Business data save + event must be atomic | ✅ Yes | ❌ No |
+| Event is part of a saga step | ✅ Yes | ❌ No |
+| At-least-once delivery required | ✅ Yes | ❌ No |
+| Kafka temporarily unavailable is acceptable | ✅ Yes (retries) | ❌ No |
+| Simple fire-and-forget notification, loss acceptable | ❌ Overkill | ✅ Yes |
+
+In CitiCore, **every saga event goes through the outbox**. Only OTP and KYC events from auth-service and user-service use direct publish — these are best-effort notifications where occasional loss is acceptable.
+
+### Interview Answer — "Explain the Outbox Pattern"
+
+> The Transactional Outbox Pattern solves the dual-write problem. Without it, if you save to the database and then publish to Kafka, a crash between those two operations leaves you inconsistent — the DB is updated but the event never fires. The outbox pattern solves this by writing the event payload to an outbox table in the same database transaction as the business data. The database's ACID guarantee ensures both writes are atomic. A background scheduler then polls for pending outbox records and publishes them to Kafka. If Kafka is down, records stay PENDING and are retried on the next poll. Nothing is ever lost as long as the database is up. The most important implementation detail is using `StringSerializer` in the outbox publisher — because the payload is already stored as a JSON string in the database, using `JsonSerializer` would double-encode it, wrapping the string in extra quotes and breaking deserialisation on the consumer side.
+
+---
+## 16. Kafka vs RabbitMQ
 
 | Aspect | Kafka | RabbitMQ |
 |---|---|---|
@@ -1061,7 +1337,7 @@ In CitiCore, Kafka was chosen because:
 
 ---
 
-## 16. Common Interview Questions
+## 17. Common Interview Questions
 
 ### Q: What is the difference between a topic and a partition?
 

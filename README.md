@@ -1,7 +1,4 @@
-# 📨 Kafka — Complete Interview Preparation Guide
-> Targeted at **2.5+ Years of Experience** | Spring Boot + Java focus | Real CitiCore project examples
-
----
+# 📨 Kafka — Complete Interview Preparation
 
 ## 📋 Table of Contents
 
